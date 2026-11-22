@@ -801,13 +801,19 @@ class DAOSArrayStore(Store):
 
         async def _run() -> None:
             try:
-                items = [(fk, mv) for fk, mv, _ in batch]
-                await loop.run_in_executor(_CTX.executor, self._write_arrays_batch_sync, items)
-                for _, _, fut in batch:
+                kv_items = [(fk, mv) for key, fk, mv, _ in batch if not _is_chunk_key(key)]
+                arr_items = [(fk, mv) for key, fk, mv, _ in batch if _is_chunk_key(key)]
+                def _exec_batch() -> None:
+                    if kv_items:
+                        self._kv_put_batch_sync(kv_items)
+                    if arr_items:
+                        self._write_arrays_batch_sync(arr_items)
+                await loop.run_in_executor(_CTX.executor, _exec_batch)
+                for _, _, _, fut in batch:
                     if not fut.done():
                         fut.set_result(None)
             except BaseException as exc:
-                for _, _, fut in batch:
+                for _, _, _, fut in batch:
                     if not fut.done():
                         fut.set_exception(exc)
             finally:
@@ -818,9 +824,8 @@ class DAOSArrayStore(Store):
         loop.create_task(_run())
 
     async def set(self, key: str, value: Buffer) -> None:
-        if not _is_chunk_key(key) or (
-            self._chunk_bytes_hint is not None and self._chunk_bytes_hint > self._INLINE_THRESHOLD
-        ):
+        mv = _buf_to_mv(value)
+        if _is_chunk_key(key) and len(mv) > self._INLINE_THRESHOLD:
             await self.set_many([(key, value)])
             return
         await self._ensure_open()
@@ -831,7 +836,7 @@ class DAOSArrayStore(Store):
             self._set_batch = []
             self._set_scheduled = False
             self._set_in_flight = False
-        self._set_batch.append((self._full_key(key), _buf_to_mv(value), fut))
+        self._set_batch.append((key, self._full_key(key), mv, fut))
         if not self._set_in_flight and not self._set_scheduled:
             self._set_scheduled = True
             loop.call_soon(self._flush_set_batch, loop)
