@@ -155,6 +155,8 @@ class DAOSArrayStore(Store):
         self.stripe_size = stripe_size
         self._kv_oh = ffi.daos_handle_t(ffi.DAOS_HDL_INVAL)
         self._chunk_bytes_hint: int | None = None
+        self._pending_writes: list[tuple[str, Buffer]] = []
+        self._flush_future: asyncio.Future[None] | None = None
         _CTX.ensure_open(pool, cont)
         _CTX.executor.submit(self._open_kv_sync).result()
 
@@ -196,7 +198,7 @@ class DAOSArrayStore(Store):
     def _ensure_open_sync(self) -> None:
         if not self._is_open:
             _CTX.ensure_open(self.pool, self.cont)
-            self._open_kv_sync()
+            _CTX.executor.submit(self._open_kv_sync).result()
             self._is_open = True
 
     def get_sync(
@@ -214,22 +216,20 @@ class DAOSArrayStore(Store):
             raise ValueError(f"Unexpected byte_range, got {byte_range!r}")
 
         fkey = self._full_key(key)
-        if _is_chunk_key(key):
-            raw = self._read_arrays_batch_sync([(fkey, byte_range)])[0]
-        else:
+
+        def _op() -> bytearray | None:
+            if _is_chunk_key(key):
+                return self._read_arrays_batch_sync([(fkey, byte_range)])[0]
             raw = self._kv_get_sync(fkey)
             if raw is not None and key.endswith("zarr.json"):
                 inferred = _infer_chunk_bytes_from_zarr_json(raw)
                 if inferred is not None:
                     self._chunk_bytes_hint = inferred
             if raw is not None and byte_range is not None:
-                if isinstance(byte_range, RangeByteRequest):
-                    raw = raw[byte_range.start : byte_range.end]
-                elif isinstance(byte_range, OffsetByteRequest):
-                    raw = raw[byte_range.offset :]
-                elif isinstance(byte_range, SuffixByteRequest):
-                    raw = raw[-byte_range.suffix :]
+                return self._slice_bytes(raw, byte_range)
+            return raw
 
+        raw = _CTX.executor.submit(_op).result()
         return prototype.buffer.from_bytes(raw) if raw is not None else None
 
     def set_sync(self, key: str, value: Buffer) -> None:
@@ -237,30 +237,35 @@ class DAOSArrayStore(Store):
         self._check_writable()
         fkey = self._full_key(key)
         mv = _buf_to_mv(value)
-        if _is_chunk_key(key):
-            self._write_arrays_batch_sync([(fkey, mv)])
-        else:
-            self._kv_put_sync(fkey, mv)
+
+        def _op() -> None:
+            if _is_chunk_key(key):
+                self._write_arrays_batch_sync([(fkey, mv)])
+            else:
+                self._kv_put_sync(fkey, mv)
+
+        _CTX.executor.submit(_op).result()
 
     def delete_sync(self, key: str) -> None:
         self._ensure_open_sync()
         self._check_writable()
         fkey = self._full_key(key)
-        if _is_chunk_key(key):
-            oid = self._array_oid(fkey)
-            aoh = ffi.daos_handle_t()
-            cell_sz, chunk_sz = ffi.daos_size_t(), ffi.daos_size_t()
-            rc = ffi.libdaos.daos_array_open(
-                _CTX.coh, oid, ffi.DAOS_TX_NONE, ffi.DAOS_OO_RW,
-                ctypes.byref(cell_sz), ctypes.byref(chunk_sz), ctypes.byref(aoh), None,
-            )
-            if rc == 0:
-                ffi.libdaos.daos_array_destroy(aoh, ffi.DAOS_TX_NONE, None)
-                ffi.libdaos.daos_array_close(aoh, None)
-            # Also remove from KV index if tracked there
+
+        def _op() -> None:
+            if _is_chunk_key(key):
+                oid = self._array_oid(fkey)
+                aoh = ffi.daos_handle_t()
+                cell_sz, chunk_sz = ffi.daos_size_t(), ffi.daos_size_t()
+                rc = ffi.libdaos.daos_array_open(
+                    _CTX.coh, oid, ffi.DAOS_TX_NONE, ffi.DAOS_OO_RW,
+                    ctypes.byref(cell_sz), ctypes.byref(chunk_sz), ctypes.byref(aoh), None,
+                )
+                if rc == 0:
+                    ffi.libdaos.daos_array_destroy(aoh, ffi.DAOS_TX_NONE, None)
+                    ffi.libdaos.daos_array_close(aoh, None)
             ffi.libdaos.daos_kv_remove(self._kv_oh, ffi.DAOS_TX_NONE, 0, fkey.encode("utf-8"), None)
-        else:
-            ffi.libdaos.daos_kv_remove(self._kv_oh, ffi.DAOS_TX_NONE, 0, fkey.encode("utf-8"), None)
+
+        _CTX.executor.submit(_op).result()
 
     def __setstate__(self, state: dict[str, object]) -> None:
         self.pool = str(state["pool"])
@@ -270,6 +275,8 @@ class DAOSArrayStore(Store):
         self.stripe_size = int(state["stripe_size"])  # type: ignore[arg-type]
         self._kv_oh = ffi.daos_handle_t(ffi.DAOS_HDL_INVAL)
         self._chunk_bytes_hint = None
+        self._pending_writes = []
+        self._flush_future = None
         self._is_open = bool(state["_is_open"])
         if self._is_open:
             _CTX.ensure_open(self.pool, self.cont)
@@ -493,79 +500,181 @@ class DAOSArrayStore(Store):
         if not chunk_items:
             return
 
-        non_empty: list[tuple[str, memoryview, ffi.daos_handle_t]] = []
-        large_keys: list[str] = []
-        inline_kv: list[tuple[str, bytearray]] = []
+        # Route small chunks (<= _INLINE_THRESHOLD) directly into KV with 0x02 prefix
+        # so _read_arrays_batch_sync's prefer_kv fast path hits on the first RPC.
+        inline_items: list[tuple[str, bytes]] = []
+        array_items: list[tuple[str, memoryview]] = []
         for fkey, mv in chunk_items:
-            nbytes = len(mv)
-            if nbytes <= self._INLINE_THRESHOLD:
-                tagged = bytearray(nbytes + 1)
-                tagged[0] = 2  # inline KV payload marker
-                if nbytes:
-                    tagged[1:] = mv
-                inline_kv.append((fkey, tagged))
+            if len(mv) <= self._INLINE_THRESHOLD:
+                inline_items.append((fkey, b"\x02" + bytes(mv)))
             else:
-                aoh = self._open_or_create_array(fkey, nbytes)
-                non_empty.append((fkey, mv, aoh))
-                large_keys.append(fkey)
-        if inline_kv:
-            self._kv_put_batch_sync(inline_kv)
+                array_items.append((fkey, mv))
 
+        if inline_items:
+            self._kv_put_batch_sync(inline_items)
+
+        n = len(array_items)
+        if n == 0:
+            return
+
+        # --- Phase 1: Pipeline daos_array_create asynchronously ---
+        aohs = [ffi.daos_handle_t() for _ in range(n)]
+        create_events = (ffi.daos_event_t * n)()
+
+        for i, (fkey, mv) in enumerate(array_items):
+            nbytes = len(mv)
+            oid = self._array_oid(fkey, nbytes)
+            ffi.check_rc(
+                ffi.libdaos.daos_event_init(ctypes.byref(create_events[i]), _CTX.eqh, None),
+                "event_init(create)",
+            )
+            ffi.check_rc(
+                ffi.libdaos.daos_array_create(
+                    _CTX.coh,
+                    oid,
+                    ffi.DAOS_TX_NONE,
+                    1,
+                    self.stripe_size,
+                    ctypes.byref(aohs[i]),
+                    ctypes.byref(create_events[i]),
+                ),
+                f"array_create_async({fkey})",
+            )
+
+        ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * n)()
+        completed = 0
+        try:
+            while completed < n:
+                rc = ffi.libdaos.daos_eq_poll(
+                    _CTX.eqh, 1, ffi.DAOS_EQ_WAIT, n - completed, ev_ptrs
+                )
+                if rc < 0:
+                    ffi.check_rc(rc, "daos_eq_poll(create)")
+                completed += rc
+        finally:
+            for i in range(n):
+                ffi.libdaos.daos_event_fini(ctypes.byref(create_events[i]))
+
+        # Handle any chunks that already existed (_DER_EXIST) and separate non-empty writes
+        non_empty: list[tuple[str, memoryview, ffi.daos_handle_t]] = []
+        for i, (fkey, mv) in enumerate(array_items):
+            nbytes = len(mv)
+            err = create_events[i].ev_error
+            if err == _DER_EXIST:
+                oid = self._array_oid(fkey, nbytes)
+                cell_sz, chunk_sz = ffi.daos_size_t(), ffi.daos_size_t()
+                rc = ffi.libdaos.daos_array_open(
+                    _CTX.coh,
+                    oid,
+                    ffi.DAOS_TX_NONE,
+                    ffi.DAOS_OO_RW,  # <-- fixed: was missing
+                    ctypes.byref(cell_sz),
+                    ctypes.byref(chunk_sz),
+                    ctypes.byref(aohs[i]),
+                    None,
+                )
+                ffi.check_rc(rc, f"array_open_rw({fkey})")
+                ffi.check_rc(
+                    ffi.libdaos.daos_array_set_size(aohs[i], ffi.DAOS_TX_NONE, nbytes, None),
+                    f"array_set_size({fkey})",
+                )
+            elif err != 0:
+                ffi.check_rc(err, f"array_create_completion({fkey})")
+
+            if nbytes == 0:
+                ffi.libdaos.daos_array_close(aohs[i], None)
+            else:
+                non_empty.append((fkey, mv, aohs[i]))
+
+        # --- Phase 2: Pipeline daos_array_write asynchronously ---
         m = len(non_empty)
         if m > 0:
-            events = (ffi.daos_event_t * m)()
-            rgs = (ffi.daos_range_t * m)()
-            iovs = (ffi.d_iov_t * m)()
-            sgls = (ffi.d_sg_list_t * m)()
-            iods = (ffi.daos_array_iod_t * m)()
+            write_events = (ffi.daos_event_t * m)()
             keepalive: list[object] = []
-
             for i, (fkey, mv, aoh) in enumerate(non_empty):
                 nbytes = len(mv)
-                ffi.check_rc(ffi.libdaos.daos_event_init(ctypes.byref(events[i]), _CTX.eqh, None), "event_init")
+                ffi.check_rc(
+                    ffi.libdaos.daos_event_init(ctypes.byref(write_events[i]), _CTX.eqh, None),
+                    "event_init(write)",
+                )
                 ptr, arr_keep = _mv_to_void_ptr(mv)
-                keepalive.append(arr_keep)
-
-                iovs[i].iov_buf = ptr
-                iovs[i].iov_buf_len = nbytes
-                iovs[i].iov_len = nbytes
-
-                sgls[i].sg_nr = 1
-                sgls[i].sg_nr_out = 0
-                sgls[i].sg_iovs = ctypes.pointer(iovs[i])
-
-                rgs[i].rg_idx = 0
-                rgs[i].rg_len = nbytes
-
-                iods[i].arr_nr = 1
-                iods[i].arr_rgs = ctypes.pointer(rgs[i])
-                iods[i].arr_nr_short_read = 0
-                iods[i].arr_nr_read = 0
-
+                iov = ffi.d_iov_t(iov_buf=ptr, iov_buf_len=nbytes, iov_len=nbytes)
+                sgl = ffi.d_sg_list_t(sg_nr=1, sg_nr_out=0, sg_iovs=ctypes.pointer(iov))
+                rg = ffi.daos_range_t(rg_idx=0, rg_len=nbytes)
+                iod = ffi.daos_array_iod_t(
+                    arr_nr=1,
+                    arr_rgs=ctypes.pointer(rg),
+                    arr_nr_short_read=0,
+                    arr_nr_read=0,
+                )
+                keepalive.extend((arr_keep, iov, sgl, rg, iod))
                 ffi.check_rc(
                     ffi.libdaos.daos_array_write(
-                        aoh, ffi.DAOS_TX_NONE, ctypes.byref(iods[i]), ctypes.byref(sgls[i]), ctypes.byref(events[i])
+                        aoh,
+                        ffi.DAOS_TX_NONE,
+                        ctypes.byref(iod),
+                        ctypes.byref(sgl),
+                        ctypes.byref(write_events[i]),
                     ),
                     f"array_write_async({fkey})",
                 )
-            ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * m)()
+
+            w_ptrs = (ctypes.POINTER(ffi.daos_event_t) * m)()
             completed = 0
             try:
                 while completed < m:
-                    rc = ffi.libdaos.daos_eq_poll(_CTX.eqh, 1, ffi.DAOS_EQ_WAIT, m - completed, ev_ptrs)
+                    rc = ffi.libdaos.daos_eq_poll(
+                        _CTX.eqh, 1, ffi.DAOS_EQ_WAIT, m - completed, w_ptrs
+                    )
                     if rc < 0:
                         ffi.check_rc(rc, "daos_eq_poll(write)")
                     for j in range(rc):
-                        ffi.check_rc(ev_ptrs[j].contents.ev_error, "array_write_completion")
+                        ffi.check_rc(w_ptrs[j].contents.ev_error, "array_write_completion")
                     completed += rc
             finally:
                 for i, (_, _, aoh) in enumerate(non_empty):
-                    ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
+                    ffi.libdaos.daos_event_fini(ctypes.byref(write_events[i]))
                     ffi.libdaos.daos_array_close(aoh, None)
 
-        # Record chunk keys in KV index so StoreTests list/list_prefix/list_dir see all keys
-        if large_keys:
-            self._kv_put_batch_sync([(fkey, b"\x01") for fkey in large_keys])
+        # --- Phase 3: Pipeline KV index updates asynchronously ---
+        kv_events = (ffi.daos_event_t * n)()
+        marker = ctypes.c_char(b"\x01")
+        marker_ptr = ctypes.cast(ctypes.byref(marker), ctypes.c_void_p)
+        b_keys = [fkey.encode("utf-8") for fkey, _ in chunk_items]
+
+        for i, b_key in enumerate(b_keys):
+            ffi.check_rc(
+                ffi.libdaos.daos_event_init(ctypes.byref(kv_events[i]), _CTX.eqh, None),
+                "event_init(kv)",
+            )
+            ffi.check_rc(
+                ffi.libdaos.daos_kv_put(
+                    self._kv_oh,
+                    ffi.DAOS_TX_NONE,
+                    0,
+                    b_key,
+                    1,
+                    marker_ptr,
+                    ctypes.byref(kv_events[i]),
+                ),
+                "kv_put_async",
+            )
+
+        kv_ptrs = (ctypes.POINTER(ffi.daos_event_t) * n)()
+        completed = 0
+        try:
+            while completed < n:
+                rc = ffi.libdaos.daos_eq_poll(
+                    _CTX.eqh, 1, ffi.DAOS_EQ_WAIT, n - completed, kv_ptrs
+                )
+                if rc < 0:
+                    ffi.check_rc(rc, "daos_eq_poll(kv_put)")
+                for j in range(rc):
+                    ffi.check_rc(kv_ptrs[j].contents.ev_error, "kv_put_completion")
+                completed += rc
+        finally:
+            for i in range(n):
+                ffi.libdaos.daos_event_fini(ctypes.byref(kv_events[i]))
 
     def _read_arrays_batch_sync(
         self, chunk_reqs: list[tuple[str, ByteRequest | None]]
@@ -791,56 +900,33 @@ class DAOSArrayStore(Store):
         raw_list = await loop.run_in_executor(_CTX.executor, _op)
         return [prototype.buffer.from_bytes(item) if item is not None else None for item in raw_list]
 
-    def _flush_set_batch(self, loop: asyncio.AbstractEventLoop) -> None:
-        self._set_scheduled = False
-        if getattr(self, "_set_in_flight", False) or not self._set_batch:
-            return
-        self._set_in_flight = True
-        batch = self._set_batch[:64]
-        del self._set_batch[:64]
-
-        async def _run() -> None:
-            try:
-                kv_items = [(fk, mv) for key, fk, mv, _ in batch if not _is_chunk_key(key)]
-                arr_items = [(fk, mv) for key, fk, mv, _ in batch if _is_chunk_key(key)]
-                def _exec_batch() -> None:
-                    if kv_items:
-                        self._kv_put_batch_sync(kv_items)
-                    if arr_items:
-                        self._write_arrays_batch_sync(arr_items)
-                await loop.run_in_executor(_CTX.executor, _exec_batch)
-                for _, _, _, fut in batch:
-                    if not fut.done():
-                        fut.set_result(None)
-            except BaseException as exc:
-                for _, _, _, fut in batch:
-                    if not fut.done():
-                        fut.set_exception(exc)
-            finally:
-                self._set_in_flight = False
-                if self._set_batch:
-                    self._flush_set_batch(loop)
-
-        loop.create_task(_run())
-
     async def set(self, key: str, value: Buffer) -> None:
-        mv = _buf_to_mv(value)
-        if _is_chunk_key(key) and len(mv) > self._INLINE_THRESHOLD:
-            await self.set_many([(key, value)])
-            return
         await self._ensure_open()
         self._check_writable()
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[None] = loop.create_future()
-        if not hasattr(self, "_set_batch"):
-            self._set_batch = []
-            self._set_scheduled = False
-            self._set_in_flight = False
-        self._set_batch.append((key, self._full_key(key), mv, fut))
-        if not self._set_in_flight and not self._set_scheduled:
-            self._set_scheduled = True
-            loop.call_soon(self._flush_set_batch, loop)
-        await fut
+        self._pending_writes.append((key, value))
+
+        if self._flush_future is None:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[None] = loop.create_future()
+            self._flush_future = fut
+
+            # Yield one tick so all ready Zarr chunk tasks enqueue into _pending_writes
+            await asyncio.sleep(0)
+
+            batch = self._pending_writes
+            self._pending_writes = []
+            self._flush_future = None
+            try:
+                await self.set_many(batch)
+                if not fut.done():
+                    fut.set_result(None)
+            except Exception as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                    fut.exception()  # Mark retrieved if no other waiters exist
+                raise
+        else:
+            await self._flush_future
 
     async def set_many(self, values: Iterable[tuple[str, Buffer]]) -> None:
         await self._ensure_open()
@@ -866,18 +952,6 @@ class DAOSArrayStore(Store):
         loop = asyncio.get_running_loop()
 
         def _op() -> bool:
-            if _is_chunk_key(key):
-                oid = self._array_oid(fkey)
-                aoh = ffi.daos_handle_t()
-                cell_sz, chunk_sz = ffi.daos_size_t(), ffi.daos_size_t()
-                rc = ffi.libdaos.daos_array_open(
-                    _CTX.coh, oid, ffi.DAOS_TX_NONE, ffi.DAOS_OO_RO,
-                    ctypes.byref(cell_sz), ctypes.byref(chunk_sz), ctypes.byref(aoh), None,
-                )
-                if rc == 0:
-                    ffi.libdaos.daos_array_close(aoh, None)
-                    return True
-                return False
             sz = ffi.daos_size_t(ffi.DAOS_REC_ANY)
             rc = ffi.libdaos.daos_kv_get(
                 self._kv_oh, ffi.DAOS_TX_NONE, 0, fkey.encode("utf-8"), ctypes.byref(sz), None, None
@@ -920,7 +994,6 @@ class DAOSArrayStore(Store):
 
         while not ffi.anchor_is_eof(anchor):
             nr = ctypes.c_uint32(256)
-            if nr.value == 0: break
             iov = ffi.d_iov_t(iov_buf=ctypes.cast(buf, ctypes.c_void_p), iov_buf_len=65536, iov_len=0)
             sgl = ffi.d_sg_list_t(sg_nr=1, sg_nr_out=0, sg_iovs=ctypes.pointer(iov))
             ffi.check_rc(
