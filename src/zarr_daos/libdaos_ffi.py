@@ -216,6 +216,13 @@ libdaos.daos_array_open.argtypes = [
 ]
 libdaos.daos_array_open.restype = ctypes.c_int
 
+libdaos.daos_array_open_with_attr.argtypes = [
+    daos_handle_t, daos_obj_id_t, daos_handle_t, ctypes.c_uint,
+    daos_size_t, daos_size_t,
+    ctypes.POINTER(daos_handle_t), ctypes.c_void_p,
+]
+libdaos.daos_array_open_with_attr.restype = ctypes.c_int
+
 libdaos.daos_array_write.argtypes = [
     daos_handle_t, daos_handle_t,
     ctypes.POINTER(daos_array_iod_t), ctypes.POINTER(d_sg_list_t), ctypes.c_void_p,
