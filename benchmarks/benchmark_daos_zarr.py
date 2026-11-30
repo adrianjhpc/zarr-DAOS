@@ -92,7 +92,8 @@ def bench_chunk_sweep(
                 shape=shape,
                 chunks=chunks,
                 dtype="float32",
-                compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
+                compressors=None,
+                #compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
                 overwrite=True,
             )
             arr[:] = data
@@ -122,7 +123,8 @@ def bench_chunk_sweep(
                          shape=shape,
                          chunks=chunks,
                          dtype="float32",
-                         compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
+                         compressors=None,
+                         #compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
                          overwrite=True,
                      )
                      arr[:] = data
@@ -150,7 +152,8 @@ def bench_chunk_sweep(
                 shape=shape,
                 chunks=(4, 256, 256),
                 dtype="float32",
-                compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
+                #compressors=[BloscCodec(cname="lz4", clevel=1, shuffle="bitshuffle")],
+                compressors=None,
                 overwrite=True,
             )
             arr[:] = data
@@ -181,7 +184,10 @@ def bench_sharding_and_subvolume(pool: str, cont: str, concurrency: int, dfuse_p
     for label, store in _make_backends(pool, cont, "bench_shard", dfuse_path):
         def _write(st=store):
             arr = zarr.create_array(store=st, shape=shape, shards=(64, 256, 256), chunks=(16, 64, 64),
-                                    dtype="float32", compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")], overwrite=True)
+                                    dtype="float32", 
+                                    #compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")], 
+                                    compressors=None,
+                                    overwrite=True)
             arr[:] = data
         print(f"  [2/3] {label} | Sharded (16 MiB / 256 KiB)...", flush=True)
         w = _time_fn(_write, repeats=2)
@@ -199,7 +205,10 @@ def bench_domain_access_patterns(pool: str, cont: str, concurrency: int, dfuse_p
     for label, st in _make_backends(pool, cont, "bench_radio", dfuse_path):
         print(f"  [3/3] {label} | Radio Cube...", flush=True)
         w = _time_fn(lambda st=st: zarr.create_array(store=st, shape=(512, 512, 512), chunks=(64, 256, 256),
-                     dtype="float32", compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")], overwrite=True).__setitem__(slice(None), cube), repeats=1)
+                     dtype="float32", 
+                     #compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")], 
+                     compressors=None,
+                     overwrite=True).__setitem__(slice(None), cube), repeats=1)
         arr = zarr.open_array(store=st, mode="r")
         ch = _time_fn(lambda: arr[256, :, :], repeats=5) * 1000.0
         sp = _time_fn(lambda: arr[:, 256, 256], repeats=5) * 1000.0
@@ -209,7 +218,10 @@ def bench_domain_access_patterns(pool: str, cont: str, concurrency: int, dfuse_p
     for label, st in _make_backends(pool, cont, "bench_mri", dfuse_path):
         print(f"  [3/3] {label} | 3D MRI...", flush=True)
         w = _time_fn(lambda st=st: zarr.create_array(store=st, shape=(256, 256, 256), chunks=(64, 64, 64),
-                     dtype="float32", compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="shuffle")], overwrite=True).__setitem__(slice(None), mri), repeats=1)
+                     dtype="float32", 
+                     #compressors=[BloscCodec(cname="zstd", clevel=3, shuffle="shuffle")], 
+                     compressors=None,
+                     overwrite=True).__setitem__(slice(None), mri), repeats=1)
         arr = zarr.open_array(store=st, mode="r")
         ax = _time_fn(lambda: arr[128, :, :], repeats=5) * 1000.0
         co = _time_fn(lambda: arr[:, 128, :], repeats=5) * 1000.0
