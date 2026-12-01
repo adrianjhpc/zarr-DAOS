@@ -37,6 +37,9 @@ _STRIPE_THRESHOLD = 256 * 1024  # Use OC_S1 for <= 256 KiB chunks; OC_SX for >=
 _DER_EXIST = -1004
 _DER_NONEXIST = -1005
 _EMPTY_KV_SENTINEL = b"\x00ZARR_EMPTY\x00"
+_ARRAY_MAGIC = b"ZD01"
+_ARRAY_HDR_FMT = "<4sQ"
+_ARRAY_HDR_SIZE = 12
 
 
 def _buf_to_mv(buf: Buffer) -> memoryview:
@@ -762,15 +765,16 @@ class DAOSArrayStore(Store):
         truncate_targets: list[tuple[str, ffi.daos_handle_t, int]] = []
         for fkey, mv in array_items:
             nbytes = len(mv)
+            total_bytes = _ARRAY_HDR_SIZE + nbytes
             oid = self._array_oid(fkey, nbytes)
             aoh = self._get_or_open_array_handle(oid, ffi.DAOS_OO_RW)
             aohs.append(aoh)
             oid_key = (oid.lo, oid.hi)
             with self._handle_lock:
                 prev_sz = self._written_sizes.get(oid_key)
-                self._written_sizes[oid_key] = nbytes
-            if prev_sz is not None and prev_sz > nbytes:
-                truncate_targets.append((fkey, aoh, nbytes))
+                self._written_sizes[oid_key] = total_bytes
+            if prev_sz is not None and prev_sz > total_bytes:
+                truncate_targets.append((fkey, aoh, total_bytes))
 
         # Only truncate if overwriting a previously-larger cached array
         for fkey, aoh, nbytes in truncate_targets:
@@ -798,16 +802,25 @@ class DAOSArrayStore(Store):
                 )
                 inited[w_idx] = True
                 ptr, arr_keep = _mv_to_void_ptr(mv)
-                iov = ffi.d_iov_t(iov_buf=ptr, iov_buf_len=nbytes, iov_len=nbytes)
-                sgl = ffi.d_sg_list_t(sg_nr=1, sg_nr_out=0, sg_iovs=ctypes.pointer(iov))
-                rg = ffi.daos_range_t(rg_idx=0, rg_len=nbytes)
+                hdr_bytes = struct.pack(_ARRAY_HDR_FMT, _ARRAY_MAGIC, nbytes)
+                hdr_buf = ctypes.create_string_buffer(hdr_bytes, _ARRAY_HDR_SIZE)
+                iovs = (ffi.d_iov_t * 2)(
+                    ffi.d_iov_t(
+                        iov_buf=ctypes.cast(hdr_buf, ctypes.c_void_p),
+                        iov_buf_len=_ARRAY_HDR_SIZE,
+                        iov_len=_ARRAY_HDR_SIZE,
+                    ),
+                    ffi.d_iov_t(iov_buf=ptr, iov_buf_len=nbytes, iov_len=nbytes),
+                )
+                sgl = ffi.d_sg_list_t(sg_nr=2, sg_nr_out=0, sg_iovs=iovs)
+                rg = ffi.daos_range_t(rg_idx=0, rg_len=_ARRAY_HDR_SIZE + nbytes)
                 iod = ffi.daos_array_iod_t(
                     arr_nr=1,
                     arr_rgs=ctypes.pointer(rg),
                     arr_nr_short_read=0,
                     arr_nr_read=0,
                 )
-                keepalive.extend((arr_keep, iov, sgl, rg, iod))
+                keepalive.extend((arr_keep, hdr_buf, iovs, sgl, rg, iod))
                 ffi.check_rc(
                     ffi.libdaos.daos_array_write(
                         aoh,
@@ -871,6 +884,101 @@ class DAOSArrayStore(Store):
 
         results: list[np.ndarray | bytearray | None] = [None] * len(chunk_reqs)
         active: list[tuple[int, ffi.daos_handle_t, np.ndarray | bytearray, int, int]] = []
+
+        # Fast 1-RPC path for large chunks: skip KV lookup and read header + payload directly
+        if self._chunk_bytes_hint is not None and self._chunk_bytes_hint > self._INLINE_THRESHOLD:
+            _t_arr0 = time.perf_counter()
+            m = len(chunk_reqs)
+            read_len = self._chunk_bytes_hint + _ARRAY_HDR_SIZE + 64
+            outs = [np.empty(read_len, dtype=np.uint8) for _ in range(m)]
+            events = (ffi.daos_event_t * m)()
+            rgs = (ffi.daos_range_t * m)()
+            iovs = (ffi.d_iov_t * m)()
+            sgls = (ffi.d_sg_list_t * m)()
+            iods = (ffi.daos_array_iod_t * m)()
+            inited = [False] * m
+            ev_to_pos: dict[int, int] = {}
+            errs = [0] * m
+            submitted = 0
+            try:
+                for i, (fkey, br) in enumerate(chunk_reqs):
+                    self._validate_byte_range(br)
+                    oid = self._array_oid(fkey)
+                    aoh = self._get_or_open_array_handle(oid, ffi.DAOS_OO_RO)
+                    ffi.check_rc(ffi.libdaos.daos_event_init(ctypes.byref(events[i]), eqh, None), "event_init")
+                    inited[i] = True
+                    ev_to_pos[ctypes.addressof(events[i])] = i
+                    iovs[i].iov_buf = ctypes.c_void_p(outs[i].ctypes.data)
+                    iovs[i].iov_buf_len = read_len
+                    iovs[i].iov_len = read_len
+                    sgls[i].sg_nr = 1
+                    sgls[i].sg_nr_out = 0
+                    sgls[i].sg_iovs = ctypes.pointer(iovs[i])
+                    rgs[i].rg_idx = 0
+                    rgs[i].rg_len = read_len
+                    iods[i].arr_nr = 1
+                    iods[i].arr_rgs = ctypes.pointer(rgs[i])
+                    iods[i].arr_nr_short_read = 0
+                    iods[i].arr_nr_read = 0
+                    rc = ffi.libdaos.daos_array_read(
+                        aoh,
+                        ffi.DAOS_TX_NONE,
+                        ctypes.byref(iods[i]),
+                        ctypes.byref(sgls[i]),
+                        ctypes.byref(events[i]),
+                    )
+                    if rc == _DER_NONEXIST:
+                        errs[i] = _DER_NONEXIST
+                        ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
+                        inited[i] = False
+                    else:
+                        ffi.check_rc(rc, "array_read_async")
+                        submitted += 1
+
+                ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * max(1, submitted))()
+                completed = 0
+                while completed < submitted:
+                    rc = ffi.libdaos.daos_eq_poll(eqh, 1, ffi.DAOS_EQ_WAIT, submitted - completed, ev_ptrs)
+                    if rc < 0:
+                        ffi.check_rc(rc, "daos_eq_poll(read)")
+                    for j in range(rc):
+                        ev_ptr = ev_ptrs[j]
+                        pos = ev_to_pos[ctypes.addressof(ev_ptr.contents)]
+                        errs[pos] = ev_ptr.contents.ev_error
+                    completed += rc
+            finally:
+                for i in range(m):
+                    if inited[i]:
+                        ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
+
+            fallback_kv: list[tuple[int, str, ByteRequest | None]] = []
+            for i, (fkey, br) in enumerate(chunk_reqs):
+                if errs[i] == 0 and outs[i][:4].tobytes() == _ARRAY_MAGIC:
+                    nbytes = struct.unpack_from("<Q", outs[i], 4)[0]
+                    if _ARRAY_HDR_SIZE + nbytes <= read_len:
+                        payload = outs[i][_ARRAY_HDR_SIZE : _ARRAY_HDR_SIZE + nbytes]
+                        results[i] = self._slice_bytes(payload, br)
+                        continue
+                fallback_kv.append((i, fkey, br))
+
+            _t_kv_ms = 0.0
+            if fallback_kv:
+                _t_kv0 = time.perf_counter()
+                fb_vals = self._kv_get_batch_sync([fk for _, fk, _ in fallback_kv], eqh=eqh)
+                _t_kv_ms = (time.perf_counter() - _t_kv0) * 1e3
+                for (i, _, br), kv_val in zip(fallback_kv, fb_vals):
+                    if kv_val is not None and len(kv_val) >= 1 and kv_val[0] == 2:
+                        results[i] = self._slice_bytes(kv_val[1:], br)
+
+            _t_arr_ms = (time.perf_counter() - _t_arr0) * 1e3
+            with _READ_PROFILE_LOCK:
+                _READ_PROFILE['batches'] += 1
+                _READ_PROFILE['chunks'] += m
+                _READ_PROFILE['kv_ms'] += _t_kv_ms
+                _READ_PROFILE['arr_ms'] += _t_arr_ms
+                _READ_PROFILE['hint'] = self._chunk_bytes_hint
+                _READ_PROFILE['eff_w'] = self._effective_workers()
+            return results
 
         prefer_kv = True
         _t_kv0 = time.perf_counter()
@@ -961,7 +1069,7 @@ class DAOSArrayStore(Store):
                         fallback_kv.append((idx, fkey, br))
                     continue
                 ffi.check_rc(err, f"array_get_size({fkey})")
-                known_size.append((idx, br, aoh, total_sizes[pos].value))
+                known_size.append((idx, br, aoh, max(0, total_sizes[pos].value - _ARRAY_HDR_SIZE)))
 
         # Batched KV fallback for chunks that compressed below _INLINE_THRESHOLD
         if fallback_kv:
@@ -987,7 +1095,7 @@ class DAOSArrayStore(Store):
             out = np.empty(length, dtype=np.uint8)
             results[idx] = out
             if length > 0:
-                active.append((idx, aoh, out, offset, length))
+                active.append((idx, aoh, out, _ARRAY_HDR_SIZE + offset, length))
 
         # --- Phase 2: Pipeline daos_array_read asynchronously on `eqh` ---
         m = len(active)
