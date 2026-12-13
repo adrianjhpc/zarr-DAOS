@@ -14,9 +14,9 @@ _SHARED_EQ_TLS = threading.local()
 _SHARED_IO_LOCK = threading.Lock()
 _SHARED_IO_EXECUTOR: ThreadPoolExecutor | None = None
 _SHARED_EQS_WARMED = False
+_SHARED_EQ_LOCK = threading.Lock()
+_SHARED_EQS: list[ffi.daos_handle_t] = []
 _LARGE_IO_SEM = threading.Semaphore(int(os.environ.get('ZARR_DAOS_LARGE_WORKERS', '8')))
-_READ_PROFILE_LOCK = threading.Lock()
-_READ_PROFILE = {'batches': 0, 'chunks': 0, 'kv_ms': 0.0, 'arr_ms': 0.0, 'hint': None, 'eff_w': 0}
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncGenerator, Iterable
@@ -33,7 +33,6 @@ from zarr.core.buffer import Buffer, BufferPrototype, default_buffer_prototype
 
 from . import libdaos_ffi as ffi
 
-_STRIPE_THRESHOLD = 256 * 1024  # Use OC_S1 for <= 256 KiB chunks; OC_SX for >=
 _DER_EXIST = -1004
 _DER_NONEXIST = -1005
 _EMPTY_KV_SENTINEL = b"\x00ZARR_EMPTY\x00"
@@ -147,6 +146,16 @@ class _GlobalDAOSContext:
             return
 
         def _fini() -> None:
+            global _SHARED_IO_EXECUTOR, _SHARED_EQS_WARMED
+            if _SHARED_IO_EXECUTOR is not None:
+                _SHARED_IO_EXECUTOR.shutdown(wait=True)
+                _SHARED_IO_EXECUTOR = None
+            with _SHARED_EQ_LOCK:
+                eqs = list(_SHARED_EQS)
+                _SHARED_EQS.clear()
+            _SHARED_EQS_WARMED = False
+            for eqh in eqs:
+                ffi.libdaos.daos_eq_destroy(eqh, 1)
             if self.coh.value != ffi.DAOS_HDL_INVAL:
                 ffi.libdaos.daos_cont_close(self.coh, None)
             if self.poh.value != ffi.DAOS_HDL_INVAL:
@@ -175,7 +184,7 @@ class DAOSArrayStore(Store):
     _INLINE_THRESHOLD = 1024 * 1024 + 65536  # 1 MiB + 64 KiB
     _MAX_BATCH_SIZE = 256         # Drain up to 256 chunks per flush
     _NUM_WORKERS = int(os.environ.get("ZARR_DAOS_WORKERS", "16"))
-    _LARGE_CHUNK_WORKERS = int(os.environ.get("ZARR_DAOS_LARGE_WORKERS", "8"))              # 4 threads = 4 independent DAOS EQs
+    _LARGE_CHUNK_WORKERS = int(os.environ.get("ZARR_DAOS_LARGE_WORKERS", "8"))
     _HANDLE_CACHE_MAX = 512       # Max open daos_array handles
     supports_writes: bool = True
     supports_deletes: bool = True
@@ -191,8 +200,6 @@ class DAOSArrayStore(Store):
         stripe_size: int = 1048576,
     ) -> None:
         super().__init__(read_only=read_only)
-        import zarr
-
         self.pool = pool
         self.cont = cont
         self.prefix = prefix.strip("/")
@@ -266,6 +273,8 @@ class DAOSArrayStore(Store):
             eqh = ffi.daos_handle_t(ffi.DAOS_HDL_INVAL)
             ffi.check_rc(ffi.libdaos.daos_eq_create(ctypes.byref(eqh)), "daos_eq_create")
             _SHARED_EQ_TLS.eqh = eqh
+            with _SHARED_EQ_LOCK:
+                _SHARED_EQS.append(eqh)
         return eqh
 
     def _get_or_open_array_handle(
@@ -423,8 +432,8 @@ class DAOSArrayStore(Store):
         )
 
     def _array_oid(self, fkey: str, nbytes: int | None = None) -> ffi.daos_obj_id_t:
-        # All <= _INLINE_THRESHOLD chunks are inlined in KV; stripe all daos_array
-        # chunks across targets with OC_SX so write and cold-read OIDs always match.
+        # All <= _INLINE_THRESHOLD chunks are inlined in KV; use _CTX.oc_arr
+        # (default OC_S1) so write and cold-read OIDs always match.
         return ffi.make_oid(_CTX.coh, f"zarr_chunk:{fkey}", ffi.DAOS_OT_ARRAY_BYTE, _CTX.oc_arr)
 
     @staticmethod
@@ -433,6 +442,8 @@ class DAOSArrayStore(Store):
             br, (RangeByteRequest, OffsetByteRequest, SuffixByteRequest)
         ):
             raise ValueError(f"Unexpected byte_range, got {br!r}")
+
+
 
     @staticmethod
     def _slice_bytes(data: bytearray | np.ndarray, br: ByteRequest | None) -> bytearray | np.ndarray:
@@ -595,9 +606,6 @@ class DAOSArrayStore(Store):
         events = (ffi.daos_event_t * m)()
         inited = [False] * m
         keep: list[object] = []
-        import time as _t
-        _t0 = _t.perf_counter()
-        _iters = 0
         try:
             for i, (fkey, data) in enumerate(items):
                 ffi.check_rc(
@@ -623,28 +631,19 @@ class DAOSArrayStore(Store):
                     f"kv_put_async({fkey})",
                 )
 
-            _t1 = _t.perf_counter()
             ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * m)()
             completed = 0
             while completed < m:
-                _iters += 1
                 rc = ffi.libdaos.daos_eq_poll(eqh, 1, ffi.DAOS_EQ_WAIT, m - completed, ev_ptrs)
                 if rc < 0:
                     ffi.check_rc(rc, "daos_eq_poll(kv_put)")
                 for j in range(rc):
                     ffi.check_rc(ev_ptrs[j].contents.ev_error, "kv_put_completion")
                 completed += rc
-            _t2 = _t.perf_counter()
         finally:
             for i in range(m):
                 if inited[i]:
                     ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
-            _t3 = _t.perf_counter()
-            if m >= 5:
-                print(
-                    f"    [kv_put_batch] m={m} | submit={(_t1-_t0)*1e3:.1f}ms | "
-                    f"poll={(_t2-_t1)*1e3:.1f}ms (iters={_iters}) | fini={(_t3-_t2)*1e3:.1f}ms"
-                )
 
     def _kv_get_batch_sync(
         self,
@@ -886,8 +885,11 @@ class DAOSArrayStore(Store):
         active: list[tuple[int, ffi.daos_handle_t, np.ndarray | bytearray, int, int]] = []
 
         # Fast 1-RPC path for large chunks: skip KV lookup and read header + payload directly
-        if self._chunk_bytes_hint is not None and self._chunk_bytes_hint > self._INLINE_THRESHOLD:
-            _t_arr0 = time.perf_counter()
+        if (
+            self._chunk_bytes_hint is not None
+            and self._chunk_bytes_hint > self._INLINE_THRESHOLD
+            and all(br is None for _, br in chunk_reqs)
+        ):
             m = len(chunk_reqs)
             read_len = self._chunk_bytes_hint + _ARRAY_HDR_SIZE + 64
             outs = [np.empty(read_len, dtype=np.uint8) for _ in range(m)]
@@ -960,31 +962,15 @@ class DAOSArrayStore(Store):
                         results[i] = self._slice_bytes(payload, br)
                         continue
                 fallback_kv.append((i, fkey, br))
-
-            _t_kv_ms = 0.0
             if fallback_kv:
-                _t_kv0 = time.perf_counter()
                 fb_vals = self._kv_get_batch_sync([fk for _, fk, _ in fallback_kv], eqh=eqh)
-                _t_kv_ms = (time.perf_counter() - _t_kv0) * 1e3
                 for (i, _, br), kv_val in zip(fallback_kv, fb_vals):
                     if kv_val is not None and len(kv_val) >= 1 and kv_val[0] == 2:
                         results[i] = self._slice_bytes(kv_val[1:], br)
-
-            _t_arr_ms = (time.perf_counter() - _t_arr0) * 1e3
-            with _READ_PROFILE_LOCK:
-                _READ_PROFILE['batches'] += 1
-                _READ_PROFILE['chunks'] += m
-                _READ_PROFILE['kv_ms'] += _t_kv_ms
-                _READ_PROFILE['arr_ms'] += _t_arr_ms
-                _READ_PROFILE['hint'] = self._chunk_bytes_hint
-                _READ_PROFILE['eff_w'] = self._effective_workers()
             return results
 
         prefer_kv = True
-        _t_kv0 = time.perf_counter()
         kv_vals = self._kv_get_batch_sync([fk for fk, _ in chunk_reqs], eqh=eqh) if prefer_kv else None
-        _t_kv_ms = (time.perf_counter() - _t_kv0) * 1e3
-        _t_arr0 = time.perf_counter()
 
         # Collect array candidates: either size is already known from 9-byte KV marker,
         # or we need to query daos_array_get_size asynchronously in one pipelined batch.
@@ -1107,40 +1093,35 @@ class DAOSArrayStore(Store):
         iovs = (ffi.d_iov_t * m)()
         sgls = (ffi.d_sg_list_t * m)()
         iods = (ffi.daos_array_iod_t * m)()
-        keepalive: list[object] = []
-
-        for i, (_, aoh, out, offset, length) in enumerate(active):
-            ffi.check_rc(ffi.libdaos.daos_event_init(ctypes.byref(events[i]), eqh, None), "event_init")
-            iovs[i].iov_buf = ctypes.c_void_p(out.ctypes.data)
-            iovs[i].iov_buf_len = length
-            iovs[i].iov_len = length
-
-            sgls[i].sg_nr = 1
-            sgls[i].sg_nr_out = 0
-            sgls[i].sg_iovs = ctypes.pointer(iovs[i])
-
-            rgs[i].rg_idx = offset
-            rgs[i].rg_len = length
-
-            iods[i].arr_nr = 1
-            iods[i].arr_rgs = ctypes.pointer(rgs[i])
-            iods[i].arr_nr_short_read = 0
-            iods[i].arr_nr_read = 0
-
-            ffi.check_rc(
-                ffi.libdaos.daos_array_read(
-                    aoh,
-                    ffi.DAOS_TX_NONE,
-                    ctypes.byref(iods[i]),
-                    ctypes.byref(sgls[i]),
-                    ctypes.byref(events[i]),
-                ),
-                "array_read_async",
-            )
-
-        ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * m)()
-        completed = 0
+        inited = [False] * m
         try:
+            for i, (_, aoh, out, offset, length) in enumerate(active):
+                ffi.check_rc(ffi.libdaos.daos_event_init(ctypes.byref(events[i]), eqh, None), "event_init")
+                inited[i] = True
+                iovs[i].iov_buf = ctypes.c_void_p(out.ctypes.data)
+                iovs[i].iov_buf_len = length
+                iovs[i].iov_len = length
+                sgls[i].sg_nr = 1
+                sgls[i].sg_nr_out = 0
+                sgls[i].sg_iovs = ctypes.pointer(iovs[i])
+                rgs[i].rg_idx = offset
+                rgs[i].rg_len = length
+                iods[i].arr_nr = 1
+                iods[i].arr_rgs = ctypes.pointer(rgs[i])
+                iods[i].arr_nr_short_read = 0
+                iods[i].arr_nr_read = 0
+                ffi.check_rc(
+                    ffi.libdaos.daos_array_read(
+                        aoh,
+                        ffi.DAOS_TX_NONE,
+                        ctypes.byref(iods[i]),
+                        ctypes.byref(sgls[i]),
+                        ctypes.byref(events[i]),
+                    ),
+                    "array_read_async",
+                )
+            ev_ptrs = (ctypes.POINTER(ffi.daos_event_t) * m)()
+            completed = 0
             while completed < m:
                 rc = ffi.libdaos.daos_eq_poll(eqh, 1, ffi.DAOS_EQ_WAIT, m - completed, ev_ptrs)
                 if rc < 0:
@@ -1150,16 +1131,8 @@ class DAOSArrayStore(Store):
                 completed += rc
         finally:
             for i in range(m):
-                ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
-
-        _t_arr_ms = (time.perf_counter() - _t_arr0) * 1e3
-        with _READ_PROFILE_LOCK:
-            _READ_PROFILE['batches'] += 1
-            _READ_PROFILE['chunks'] += len(chunk_reqs)
-            _READ_PROFILE['kv_ms'] += _t_kv_ms
-            _READ_PROFILE['arr_ms'] += _t_arr_ms
-            _READ_PROFILE['hint'] = self._chunk_bytes_hint
-            _READ_PROFILE['eff_w'] = self._effective_workers()
+                if inited[i]:
+                    ffi.libdaos.daos_event_fini(ctypes.byref(events[i]))
         return results
 
     # --- Zarr v3 Store Async API ---
@@ -1297,25 +1270,31 @@ class DAOSArrayStore(Store):
                 results[idx] = buf
 
         if chunk_reqs:
-            n_shards = min(self._effective_workers(), len(chunk_reqs))
+            unique_map: dict[tuple[str, ByteRequest | None], list[int]] = {}
+            for idx, fkey, br in chunk_reqs:
+                unique_map.setdefault((fkey, br), []).append(idx)
+            unique_reqs = list(unique_map.keys())
+
+            n_shards = min(self._effective_workers(), len(unique_reqs))
 
             def _run_chunk_shard(
-                shard: list[tuple[int, str, ByteRequest | None]],
-            ) -> list[tuple[int, Buffer | None]]:
+                shard: list[tuple[str, ByteRequest | None]],
+            ) -> list[tuple[tuple[str, ByteRequest | None], Buffer | None]]:
                 eqh = self._get_thread_eq()
-                vals = self._read_arrays_batch_sync([(fk, br) for _, fk, br in shard], eqh=eqh)
+                vals = self._read_arrays_batch_sync(shard, eqh=eqh)
                 return [
-                    (idx, _wrap_buffer(prototype, val) if val is not None else None)
-                    for (idx, _, _), val in zip(shard, vals)
+                    (req, _wrap_buffer(prototype, val) if val is not None else None)
+                    for req, val in zip(shard, vals)
                 ]
 
             futs = [
-                loop.run_in_executor(executor, _run_chunk_shard, chunk_reqs[s::n_shards])
+                loop.run_in_executor(executor, _run_chunk_shard, unique_reqs[s::n_shards])
                 for s in range(n_shards)
             ]
             for shard_out in await asyncio.gather(*futs):
-                for idx, buf in shard_out:
-                    results[idx] = buf
+                for req, buf in shard_out:
+                    for idx in unique_map[req]:
+                        results[idx] = buf
 
         return results
 

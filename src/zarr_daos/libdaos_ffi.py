@@ -1,7 +1,6 @@
 import ctypes
 import ctypes.util
 import hashlib
-from typing import Iterator
 
 _lib_path = ctypes.util.find_library("daos") or "/usr/lib64/libdaos.so"
 libdaos = ctypes.CDLL(_lib_path, use_errno=True)
