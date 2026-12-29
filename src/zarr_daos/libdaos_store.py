@@ -218,6 +218,7 @@ class DAOSArrayStore(Store):
         self._all_eqs: list[ffi.daos_handle_t] = []
         self._handle_lock = threading.Lock()
         self._handle_cache: OrderedDict[tuple[int, int, int], ffi.daos_handle_t] = OrderedDict()
+        self._retired_handles: list[ffi.daos_handle_t] = []
         self._written_sizes: dict[tuple[int, int], int] = {}
         self._pending_writes: list = []
         self._pending_reads: list = []
@@ -307,20 +308,21 @@ class DAOSArrayStore(Store):
     ) -> ffi.daos_handle_t:
         """Insert an open daos_array handle into the LRU cache and return the live handle."""
         cache_key = (oid.lo, oid.hi, mode)
-        evicted = None
+        duplicate = None
         live = aoh
         with self._handle_lock:
             existing = self._handle_cache.get(cache_key)
             if existing is not None:
-                evicted = aoh
+                duplicate = aoh
                 live = existing
                 self._handle_cache.move_to_end(cache_key)
             else:
                 self._handle_cache[cache_key] = aoh
                 if len(self._handle_cache) > self._HANDLE_CACHE_MAX:
                     _, evicted = self._handle_cache.popitem(last=False)
-        if evicted is not None:
-            ffi.libdaos.daos_array_close(evicted, None)
+                    self._retired_handles.append(evicted)
+        if duplicate is not None:
+            ffi.libdaos.daos_array_close(duplicate, None)
         return live
 
     def _evict_array_handle(self, oid: ffi.daos_obj_id_t) -> None:
@@ -344,7 +346,9 @@ class DAOSArrayStore(Store):
         with self._handle_lock:
             handles = list(self._handle_cache.values())
             self._handle_cache.clear()
+            handles.extend(self._retired_handles)
             self._written_sizes.clear()
+
         for aoh in handles:
             ffi.libdaos.daos_array_close(aoh, None)
 
@@ -893,6 +897,8 @@ class DAOSArrayStore(Store):
             m = len(chunk_reqs)
             read_len = self._chunk_bytes_hint + _ARRAY_HDR_SIZE + 64
             outs = [np.empty(read_len, dtype=np.uint8) for _ in range(m)]
+            for _o in outs:
+                _o[:_ARRAY_HDR_SIZE] = 0
             events = (ffi.daos_event_t * m)()
             rgs = (ffi.daos_range_t * m)()
             iovs = (ffi.d_iov_t * m)()
